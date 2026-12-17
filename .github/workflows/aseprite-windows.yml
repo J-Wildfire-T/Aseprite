@@ -1,0 +1,91 @@
+name: build
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        build_type: [RelWithDebInfo]
+        ui: [gui]
+        scripting: [lua]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: "recursive"
+
+      - name: Install Dependencies
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]] ; then
+            choco install unzip -y
+          fi
+
+      - name: Install Skia
+        if: ${{ matrix.ui == 'gui' }}
+        shell: bash
+        run: |
+          this_dir=$(cygpath "${{ github.workspace }}")
+          skia_url=$(source "$this_dir/laf/misc/skia-url.sh" | xargs)
+          skia_file=$(basename "$skia_url")
+          curl --ssl-revoke-best-effort -L -o "$skia_file" "$skia_url"
+          unzip "$skia_file" -d skia
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2.28
+        with:
+          key: ${{ matrix.os }}-${{ matrix.ui }}-${{ matrix.scripting }}-${{ matrix.build_type }}
+
+      - uses: aseprite/get-ninja@main
+
+      - uses: TheMrMilchmann/setup-msvc-dev@v4
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+
+      - name: Generating Makefiles
+        shell: bash
+        run: |
+          export laf_backend=skia
+          export enable_scripting=on
+          export skia_arch=x64
+
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DENABLE_TESTS=ON \
+            -DENABLE_SCRIPTING=$enable_scripting \
+            -DENABLE_CCACHE=ON \
+            -DLAF_BACKEND=$laf_backend \
+            -DSKIA_DIR="$(realpath skia)" \
+            -DSKIA_LIBRARY_DIR="$(realpath skia/out/Release-$skia_arch)"
+
+      - name: Compiling
+        shell: bash
+        run: |
+          cd build
+          ninja
+
+      - name: Running C++ Tests
+        shell: bash
+        run: |
+          cd build
+          ctest --output-on-failure
+
+      - name: Running CLI Tests
+        if: ${{ matrix.scripting == 'lua' }}
+        shell: bash
+        run: |
+          export ASEPRITE=$PWD/build/bin/aseprite
+          cd tests
+          bash run-tests.sh
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aseprite-Windows
+          path: build/bin/
