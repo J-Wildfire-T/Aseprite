@@ -1,0 +1,161 @@
+  fetch-aseprite-info:
+    name: Fetch Aseprite release info
+    runs-on: windows-latest
+    outputs:
+      release-tag: ${{ steps.release.outputs.release-tag }}
+    steps:
+      - name: Fetch latest Aseprite release
+        id: release
+        shell: pwsh
+        run: |
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            "User-Agent" = "GitHub-Actions"
+          }
+
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/aseprite/aseprite/releases/latest" `
+            -Headers $headers
+
+          "release-tag=$($release.tag_name)" >> $env:GITHUB_OUTPUT
+
+This gets the latest GitHub release tag without using the action that triggers the warning. Your later job can keep referencing ${{ needs.fetch-aseprite-info.outputs.release-tag }} as before.
+
+If the next run says it can’t find a release or tag, share that error; it would mean the release lookup needs a different approach.
+You said
+
+list the whole code
+Duck.ai said
+yaml
+
+name: Build and release Aseprite
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "BuildLog.md"
+  workflow_dispatch:
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  fetch-aseprite-info:
+    name: Fetch Aseprite release info
+    runs-on: windows-latest
+    outputs:
+      release-tag: ${{ steps.release.outputs.release-tag }}
+    steps:
+      - name: Fetch latest Aseprite release
+        id: release
+        shell: pwsh
+        run: |
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            "User-Agent" = "GitHub-Actions"
+          }
+
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/aseprite/aseprite/releases/latest" `
+            -Headers $headers
+
+          "release-tag=$($release.tag_name)" >> $env:GITHUB_OUTPUT
+
+  create-release:
+    name: Create Release
+    runs-on: windows-latest
+    needs: fetch-aseprite-info
+    permissions:
+      contents: write
+    outputs:
+      release-tag: ${{ needs.fetch-aseprite-info.outputs.release-tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ needs.fetch-aseprite-info.outputs.release-tag }}
+          body: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}
+          skipIfReleaseExists: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  build-aseprite:
+    name: Build Aseprite for Windows
+    needs: create-release
+    permissions:
+      contents: write
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Aseprite
+        shell: bash
+        run: |
+          git clone --recurse-submodules -j8 \
+            https://github.com/aseprite/aseprite \
+            --branch "${{ needs.create-release.outputs.release-tag }}"
+
+      - name: Install Skia
+        shell: pwsh
+        working-directory: aseprite
+        run: |
+          $zip = "Skia-Windows-Release-x64.zip"
+          Invoke-WebRequest `
+            -Uri "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/$zip" `
+            -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath skia -Force
+
+      - name: Install Ninja
+        shell: pwsh
+        run: |
+          choco install ninja --yes --no-progress
+          ninja --version
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Generate Makefiles
+        shell: bash
+        working-directory: aseprite
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DENABLE_TESTS=OFF \
+            -DENABLE_SCRIPTING=ON \
+            -DENABLE_CCACHE=OFF \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR="$(realpath skia)" \
+            -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DSKIA_LIBRARY_DIR="$(realpath skia/out/Release-x64)"
+
+      - name: Compile
+        shell: bash
+        working-directory: aseprite
+        run: |
+          cd build
+          ninja
+
+      - name: Clean up build folder
+        shell: bash
+        working-directory: aseprite/build/bin
+        run: |
+          find . -mindepth 1 \
+            ! \( -name "aseprite.exe" -o -name "data" -prune \) \
+            -exec rm -rf {} +
+
+      - name: Make portable zip
+        shell: bash
+        working-directory: aseprite/build/bin
+        run: |
+          echo '# This file is here so Aseprite behaves as a portable program' > aseprite.ini
+          7z a -tzip "Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip" *
+
+      - name: Upload release
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: aseprite/build/bin/Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
+          asset_name: Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
+          tag: ${{ needs.create-release.outputs.release-tag }}
